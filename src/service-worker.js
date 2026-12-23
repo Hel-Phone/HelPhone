@@ -7,28 +7,16 @@ import { createPartialResponse } from "workbox-range-requests";
 import { AssetManager } from "./lib/assetManager.ts";
 import { TILE_CACHE_PREFIX as OFFLINE_TILE_CACHE_PREFIX, createOfflineTileHandler } from "./lib/offlineTileHandler.js";
 import { TRUSTED_TILE_KEYS } from "./lib/tileTrust.js";
-// #898: Cache poisoning defenses
-import { isOpaqueResponse, verifyCachedResponse } from "./lib/cacheIntegrity.ts";
-import { quarantineResponse, getQuarantineStats } from "./lib/cacheQuarantine.ts";
-// ISP-019 (#688): disaster-aware freshness for tiles and the road network.
 import {
-  MAP_META_CACHE,
-  ROAD_NETWORK_CACHE_PREFIX,
-  ROAD_NETWORK_LEGACY_PATH,
-  ROAD_NETWORK_MANIFEST_PATH,
-  TILE_MAX_ENTRIES,
-  isVersionedRoadNetworkPath,
-  loadIncidentZones,
-  mapFreshnessSnapshot,
-  parseRoadNetworkManifest,
-  purgeSupersededRoadNetworks,
-  refreshIncidentArea,
-  roadNetworkCacheName,
-  saveIncidentZones,
-  stampCachedAt,
-  trimTileCache,
-  versionOfRoadNetworkPath,
-} from "./lib/mapFreshness.js";
+  WASM_CACHE_MAX_ENTRIES,
+  WASM_CACHE_NAME,
+  WASM_SCHEMA_VERSION,
+  normalizeHash,
+  isJsonUrl,
+  isWasmUrl,
+  wasmCacheKey,
+  staleWasmEntries,
+} from "./lib/wasmCachePolicy.js";
 
 cleanupOutdatedCaches();
 
@@ -78,29 +66,115 @@ async function notifyQuotaPressure(stats) {
   }
 }
 
-// ADR-020: a 503 Overloaded (or X-Overloaded: 1) from dispatch switches clients
-// to bounded polling. The SW only broadcasts on state transitions so a surge of
-// 503s cannot itself become a message storm.
-let dispatchDegraded = false;
-const DISPATCH_POLL_CEILING_MS = 5_000;
-
-async function notifyDispatchOverload(response) {
-  if (dispatchDegraded) return;
-  dispatchDegraded = true;
-  const hinted = Number(response?.headers?.get?.("Retry-After") || "5") * 1000;
-  const retryAfterMs = Number.isFinite(hinted) ? Math.min(hinted, DISPATCH_POLL_CEILING_MS) : DISPATCH_POLL_CEILING_MS;
-  await postToAllClients({
-    type: "DISPATCH_OVERLOADED",
-    degraded: true,
-    retryAfterMs,
-    at: Date.now(),
-  });
+async function sha256Bytes(buffer) {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return null;
+  const digest = await subtle.digest("SHA-256", buffer);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function notifyDispatchRecovered() {
-  if (!dispatchDegraded) return;
-  dispatchDegraded = false;
-  await postToAllClients({ type: "DISPATCH_RECOVERED", degraded: false, at: Date.now() });
+async function trimAssetCache(cache, maxEntries) {
+  try {
+    const keys = await cache.keys();
+    if (keys.length <= maxEntries) return;
+    for (const key of keys.slice(0, keys.length - maxEntries)) await cache.delete(key);
+  } catch {
+    // best-effort eviction
+  }
+}
+
+/**
+ * Versioned WASM/JSON handling. WASM bytes are cached under a key carrying
+ * their content hash and schema version; stale entries for the same path are
+ * purged when a new build is stored, so an updated service worker delivers
+ * the new WASM on the next reload instead of pinning an old artifact.
+ */
+async function handleVersionedAssetRequest(request, url) {
+  const cache = await caches.open(WASM_CACHE_NAME);
+  const schemaVersion = Number(url.searchParams.get("sv")) || WASM_SCHEMA_VERSION;
+  const forceNetwork = request.cache === "no-store";
+
+  if (isJsonUrl(request.url)) {
+    if (forceNetwork) return fetch(request);
+    const key = wasmCacheKey(request.url, { schemaVersion });
+    try {
+      const network = await fetch(request);
+      if (network && network.ok) {
+        await cache.put(new Request(key), network.clone());
+        await trimAssetCache(cache, WASM_CACHE_MAX_ENTRIES);
+      }
+      return network;
+    } catch (err) {
+      const cached = await cache.match(new Request(key));
+      if (cached) return cached;
+      throw err;
+    }
+  }
+
+  const requestedHash = normalizeHash(url.searchParams.get("v"));
+  const requestedKey = wasmCacheKey(request.url, { hash: requestedHash, schemaVersion });
+  if (requestedHash && !forceNetwork) {
+    const cached = await cache.match(new Request(requestedKey));
+    if (cached) return cached;
+  }
+
+  try {
+    const network = await fetch(request);
+    if (!network || !network.ok) return network;
+    let actualHash = null;
+    try {
+      actualHash = await sha256Bytes(await network.clone().arrayBuffer());
+    } catch {
+      actualHash = requestedHash;
+    }
+    if (requestedHash && actualHash && actualHash !== requestedHash) {
+      // A stale/mismatched WASM body must never be stored or silently used.
+      return new Response("WASM integrity mismatch", {
+        status: 502,
+        headers: { "content-type": "text/plain" },
+      });
+    }
+    const hash = requestedHash || actualHash;
+    if (hash) {
+      const key = wasmCacheKey(request.url, { hash, schemaVersion });
+      const keys = await cache.keys();
+      const stale = staleWasmEntries(keys, key);
+      await Promise.all(stale.map((entry) => cache.delete(entry)));
+      const unversioned = keys.filter((entry) => {
+        try {
+          const u = new URL(entry.url);
+          return u.pathname === url.pathname && !u.searchParams.get("v");
+        } catch {
+          return false;
+        }
+      });
+      await Promise.all(unversioned.map((entry) => cache.delete(entry)));
+      await cache.put(new Request(key), network.clone());
+      await trimAssetCache(cache, WASM_CACHE_MAX_ENTRIES);
+    }
+    return network;
+  } catch (err) {
+    const keys = await cache.keys();
+    const candidates = keys.filter((entry) => {
+      try {
+        return new URL(entry.url).pathname === url.pathname;
+      } catch {
+        return false;
+      }
+    });
+    if (requestedHash) {
+      const exact = candidates.find((entry) => new URL(entry.url).searchParams.get("v") === requestedHash);
+      if (exact) return cache.match(exact);
+    }
+    const compatible = candidates.find(
+      (entry) => (new URL(entry.url).searchParams.get("sv") || String(WASM_SCHEMA_VERSION)) === String(schemaVersion),
+    );
+    if (compatible) {
+      const cached = await cache.match(compatible);
+      if (cached) return cached;
+    }
+    throw err;
+  }
 }
 
 async function evictTileOrEphemeralCaches() {
@@ -289,6 +363,7 @@ self.addEventListener("activate", (event) => {
         cacheNames.map((cacheName) => {
           if (
             cacheName !== CACHE_NAME &&
+            cacheName !== WASM_CACHE_NAME &&
             cacheName !== "helphone-zk-assets-v1" &&
             cacheName !== TILES_CACHE_NAME &&
             // Offline routing tiles (#893) are versioned and verified by the
@@ -481,13 +556,15 @@ self.addEventListener("fetch", (event) => {
       return;
     }
 
+    if (isWasmUrl(request.url) || isJsonUrl(request.url)) {
+      event.respondWith(handleVersionedAssetRequest(request, url));
+      return;
+    }
+
     if (
-      request.url.endsWith(".wasm") ||
       request.url.endsWith(".mp4") ||
-      request.url.endsWith(".webm") ||
-      request.url.endsWith(".json")
+      request.url.endsWith(".webm")
     ) {
-      const tier = request.url.endsWith(".json") ? "ephemeral" : "critical";
       event.respondWith(
         caches.match(request).then((response) => {
           return (
@@ -495,7 +572,7 @@ self.addEventListener("fetch", (event) => {
             fetch(request).then((response) => {
               const responseClone = response.clone();
               caches.open(CACHE_NAME).then((cache) => {
-                void safeCachePut(cache, request, responseClone, tier);
+                void safeCachePut(cache, request, responseClone, "critical");
               });
               return response;
             })

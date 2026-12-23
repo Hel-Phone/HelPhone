@@ -140,27 +140,34 @@ export default defineConfig(({ mode }) => ({
             },
           },
           {
-            urlPattern: /\/zk-assets\/aegis\.(chunk\d{4}|manifest\.json)$/i,
-            handler: "CacheFirst",
+            // Hash/version-keyed WASM cache: never pin a 365-day stale module.
+            // New builds are fetched network-first and the SW replaces stale
+            // entries on activation/reload.
+            urlPattern: /\.wasm(?:\?.*)?$/,
+            handler: "NetworkFirst",
             options: {
-              cacheName: "helphone-zk-assets-v1",
+              cacheName: "wasm-json-cache",
+              networkTimeoutSeconds: 3,
               expiration: {
                 maxEntries: 32,
-                maxAgeSeconds: 60 * 60 * 24 * 365,
+                maxAgeSeconds: 60 * 60 * 24 * 7,
               },
               cacheableResponse: {
-                statuses: [0, 200],
+                statuses: [200],
               },
             },
           },
           {
-            urlPattern: /.*\.(wasm|json)$/,
-            handler: "CacheFirst",
+            urlPattern: /\.json(?:\?.*)?$/,
+            handler: "StaleWhileRevalidate",
             options: {
               cacheName: "wasm-json-cache",
               expiration: {
-                maxEntries: 50,
-                maxAgeSeconds: 60 * 60 * 24 * 365,
+                maxEntries: 32,
+                maxAgeSeconds: 60 * 60 * 24,
+              },
+              cacheableResponse: {
+                statuses: [200],
               },
             },
           },
